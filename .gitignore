@@ -1,0 +1,23 @@
+# macOS
+.DS_Store
+
+# Build artifacts
+build/
+*.o
+*.obj
+*.elf
+*.bin
+*.hex
+*.map
+
+# Compiled host binary
+mavlink_ping
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# IDE
+.idea/
+*.swp

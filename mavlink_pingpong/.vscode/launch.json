@@ -1,0 +1,24 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug UNO Q (STM32U585 via ST-Link)",
+      "type": "cortex-debug",
+      "request": "launch",
+      "cwd": "${workspaceFolder}",
+      "executable": "${env:HOME}/Library/Caches/arduino/sketches/<sketch-hash>/mavlink_pingpong.ino.elf",
+      "servertype": "openocd",
+      "serverpath": "/opt/homebrew/bin/openocd",
+      "configFiles": [
+        "/opt/homebrew/share/openocd/scripts/interface/stlink.cfg",
+        "/opt/homebrew/share/openocd/scripts/target/stm32u5x.cfg"
+      ],
+      "searchDir": ["/opt/homebrew/share/openocd/scripts"],
+      "runToEntryPoint": "setup",
+      "showDevDebugOutput": "none",
+      "svdFile": "",
+      "preLaunchCommands": ["monitor reset halt"],
+      "postLaunchCommands": ["monitor reset halt"]
+    }
+  ]
+}
