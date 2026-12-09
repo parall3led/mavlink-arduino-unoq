@@ -1,410 +1,196 @@
-/**
- * mavlink_ping_host.cpp
- *
- * Pure C++ MAVLink v2 ping-pong host program.
- * Connects to Arduino UNO Q via ADB forward (TCP), sends PING messages,
- * receives PING responses, and measures round-trip latency.
- *
- * Data path: Mac → TCP localhost:5760 → ADB forward → board socat →
- *            arduino-router → ttyHS1 → STM32 Zephyr sketch
- *
- * No external dependencies — POSIX sockets only.
- *
- * Build:
- *   c++ -std=c++17 -o mavlink_ping mavlink_ping_host.cpp -lm
- *
- * Usage:
- *   ./mavlink_ping                        # default: localhost:5760, 10 pings
- *   ./mavlink_ping localhost 5760 20      # 20 pings
- */
+// mavlink_ping_host.cpp
+//
+// Pure C++17 MAVLink v2 ping-pong host program. Connects to Arduino UNO Q
+// via ADB-forwarded TCP, sends PING messages, receives PING responses, and
+// measures round-trip latency.
+//
+// Data path: Mac → TCP localhost:5761 → ADB forward → board socat →
+//            arduino-router → ttyHS1 → STM32 Zephyr sketch
+//
+// No external deps — POSIX sockets only. Build: see Makefile.
+// Usage:
+//   ./mavlink_ping                        # localhost:5761, 10 pings
+//   ./mavlink_ping localhost 5761 20      # 20 pings
 
+#include "mavlink_v2.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
-#include <cmath>
-#include <unistd.h>
-#include <errno.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
+#include <thread>
+#include <vector>
+
 #include <arpa/inet.h>
 #include <netdb.h>
-#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
-// ======================================================================
-//  MAVLink v2 constants
-// ======================================================================
+// MSG_NOSIGNAL isn't portable — on macOS we rely on SO_NOSIGPIPE / SIG_IGN.
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
-constexpr uint8_t  MAVLINK_STX_V2       = 0xFD;
-constexpr uint8_t  HOST_SYS_ID          = 255;
-constexpr uint8_t  HOST_COMP_ID         = 1;
+namespace mv = mavlink_v2;
 
-constexpr uint32_t MSG_ID_HEARTBEAT     = 0;
-constexpr uint32_t MSG_ID_PING          = 4;
-constexpr uint32_t MSG_ID_STATUSTEXT    = 253;
+namespace {
 
-constexpr uint8_t  CRC_EXTRA_HEARTBEAT  = 50;
-constexpr uint8_t  CRC_EXTRA_PING       = 237;
-constexpr uint8_t  CRC_EXTRA_STATUSTEXT = 83;
+constexpr uint8_t  HOST_SYSID      = 255;
+constexpr uint8_t  HOST_COMPID     = 1;
+constexpr int      PING_TIMEOUT_MS = 1000;
+constexpr std::chrono::milliseconds INTER_PING_GAP{100};
 
-// ======================================================================
-//  CRC X.25 — identical to the Arduino implementation
-// ======================================================================
-
-static uint16_t crc_accumulate(uint8_t b, uint16_t crc) {
-    uint8_t tmp = b ^ static_cast<uint8_t>(crc & 0xFF);
-    tmp ^= (tmp << 4);
-    crc = (crc >> 8)
-        ^ (static_cast<uint16_t>(tmp) << 8)
-        ^ (static_cast<uint16_t>(tmp) << 3)
-        ^ (static_cast<uint16_t>(tmp) >> 4);
-    return crc;
+uint64_t now_usec() {
+    using namespace std::chrono;
+    return duration_cast<microseconds>(
+               steady_clock::now().time_since_epoch()).count();
 }
 
-static uint8_t crc_extra_for_msgid(uint32_t msgid) {
-    switch (msgid) {
-        case MSG_ID_HEARTBEAT:  return CRC_EXTRA_HEARTBEAT;
-        case MSG_ID_PING:       return CRC_EXTRA_PING;
-        case MSG_ID_STATUSTEXT: return CRC_EXTRA_STATUSTEXT;
-        default:                return 0;
-    }
-}
-
-// ======================================================================
-//  Packet builder
-// ======================================================================
-
-static uint8_t g_seq = 0;
-
-static uint16_t mavlink_pack(uint8_t *out, uint32_t msgid,
-                              const uint8_t *payload, uint8_t payload_len) {
-    out[0] = MAVLINK_STX_V2;
-    out[1] = payload_len;
-    out[2] = 0;
-    out[3] = 0;
-    out[4] = g_seq++;
-    out[5] = HOST_SYS_ID;
-    out[6] = HOST_COMP_ID;
-    out[7] = static_cast<uint8_t>(msgid & 0xFF);
-    out[8] = static_cast<uint8_t>((msgid >> 8) & 0xFF);
-    out[9] = static_cast<uint8_t>((msgid >> 16) & 0xFF);
-
-    std::memcpy(&out[10], payload, payload_len);
-
-    uint16_t crc = 0xFFFF;
-    for (int i = 1; i < 10; i++)
-        crc = crc_accumulate(out[i], crc);
-    for (int i = 0; i < payload_len; i++)
-        crc = crc_accumulate(payload[i], crc);
-    crc = crc_accumulate(crc_extra_for_msgid(msgid), crc);
-
-    uint16_t idx = 10 + payload_len;
-    out[idx]     = static_cast<uint8_t>(crc & 0xFF);
-    out[idx + 1] = static_cast<uint8_t>(crc >> 8);
-    return idx + 2;
-}
-
-// ======================================================================
-//  Timing
-// ======================================================================
-
-static uint64_t now_usec() {
-    struct timeval tv;
-    gettimeofday(&tv, nullptr);
-    return static_cast<uint64_t>(tv.tv_sec) * 1000000ULL
-         + static_cast<uint64_t>(tv.tv_usec);
-}
-
-// ======================================================================
-//  Message builders
-// ======================================================================
-
-static uint16_t build_ping(uint8_t *out, uint32_t seq) {
-    uint8_t payload[14];
+uint16_t build_ping(uint8_t *out, size_t out_cap, uint32_t seq, uint8_t frame_seq) {
+    uint8_t payload[14] = {};
     uint64_t ts = now_usec();
-    std::memcpy(&payload[0], &ts, 8);
+    std::memcpy(&payload[0], &ts,  8);
     std::memcpy(&payload[8], &seq, 4);
-    payload[12] = 0;   // target_system = 0 → request
-    payload[13] = 0;   // target_component = 0 → request
-    return mavlink_pack(out, MSG_ID_PING, payload, 14);
+    // payload[12..13] = 0 → outgoing request (target_system / component both 0)
+    return mv::pack(out, out_cap, mv::MSG_ID_PING, payload, 14,
+                    HOST_SYSID, HOST_COMPID, frame_seq);
 }
 
-// ======================================================================
-//  MAVLink v2 parser
-// ======================================================================
-
-enum class ParseState { IDLE, GOT_STX, PAYLOAD, CRC_PHASE };
-
-struct ParserCtx {
-    ParseState state = ParseState::IDLE;
-    uint8_t  header[9]{};
-    uint8_t  payload[255]{};
-    uint8_t  payload_len = 0;
-    uint8_t  header_idx  = 0;
-    uint8_t  payload_idx = 0;
-    uint8_t  crc_idx     = 0;
-    uint8_t  crc_bytes[2]{};
-};
-
-static void parser_init(ParserCtx &p) {
-    std::memset(&p, 0, sizeof(p));
-    p.state = ParseState::IDLE;
-}
-
-static bool parser_feed(ParserCtx &p, uint8_t b) {
-    switch (p.state) {
-    case ParseState::IDLE:
-        if (b == MAVLINK_STX_V2) {
-            p.state      = ParseState::GOT_STX;
-            p.header_idx = 0;
-        }
-        return false;
-
-    case ParseState::GOT_STX:
-        p.header[p.header_idx++] = b;
-        if (p.header_idx >= 9) {
-            p.payload_len = p.header[0];
-            p.payload_idx = 0;
-            if (p.payload_len == 0) {
-                p.state   = ParseState::CRC_PHASE;
-                p.crc_idx = 0;
-            } else {
-                p.state = ParseState::PAYLOAD;
-            }
-        }
-        return false;
-
-    case ParseState::PAYLOAD:
-        p.payload[p.payload_idx++] = b;
-        if (p.payload_idx >= p.payload_len) {
-            p.state   = ParseState::CRC_PHASE;
-            p.crc_idx = 0;
-        }
-        return false;
-
-    case ParseState::CRC_PHASE:
-        p.crc_bytes[p.crc_idx++] = b;
-        if (p.crc_idx >= 2) {
-            uint16_t crc = 0xFFFF;
-            for (int i = 0; i < 9; i++)
-                crc = crc_accumulate(p.header[i], crc);
-            for (int i = 0; i < p.payload_len; i++)
-                crc = crc_accumulate(p.payload[i], crc);
-
-            uint32_t msgid = static_cast<uint32_t>(p.header[6])
-                           | (static_cast<uint32_t>(p.header[7]) << 8)
-                           | (static_cast<uint32_t>(p.header[8]) << 16);
-            crc = crc_accumulate(crc_extra_for_msgid(msgid), crc);
-
-            uint16_t recv_crc = static_cast<uint16_t>(p.crc_bytes[0])
-                              | (static_cast<uint16_t>(p.crc_bytes[1]) << 8);
-
-            p.state = ParseState::IDLE;
-            return (crc == recv_crc);
-        }
-        return false;
-    }
-    p.state = ParseState::IDLE;
-    return false;
-}
-
-static uint32_t parser_msgid(const ParserCtx &p) {
-    return static_cast<uint32_t>(p.header[6])
-         | (static_cast<uint32_t>(p.header[7]) << 8)
-         | (static_cast<uint32_t>(p.header[8]) << 16);
-}
-
-static uint8_t parser_sysid(const ParserCtx &p) { return p.header[4]; }
-
-// ======================================================================
-//  TCP connection (for ADB forward)
-// ======================================================================
-
-static int tcp_connect(const char *host, int port) {
-    struct addrinfo hints{}, *res;
+int tcp_connect(const char *host, int port) {
+    addrinfo hints{};
     hints.ai_family   = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
 
     char port_str[16];
     std::snprintf(port_str, sizeof(port_str), "%d", port);
 
-    if (getaddrinfo(host, port_str, &hints, &res) != 0) {
-        std::fprintf(stderr, "Error: cannot resolve %s\n", host);
+    addrinfo *res = nullptr;
+    if (int err = getaddrinfo(host, port_str, &hints, &res); err != 0) {
+        std::fprintf(stderr, "getaddrinfo: %s\n", gai_strerror(err));
         return -1;
     }
 
-    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (fd < 0) {
-        perror("socket");
+    int sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (sock < 0) {
+        std::perror("socket");
         freeaddrinfo(res);
         return -1;
     }
-
-    if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
-        perror("connect");
-        close(fd);
+    if (connect(sock, res->ai_addr, res->ai_addrlen) < 0) {
+        std::perror("connect");
+        close(sock);
         freeaddrinfo(res);
         return -1;
     }
-
     freeaddrinfo(res);
 
-    // Disable Nagle for low latency
     int flag = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
-
-    return fd;
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
+#ifdef SO_NOSIGPIPE
+    setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &flag, sizeof(flag));
+#endif
+    return sock;
 }
 
-// ======================================================================
-//  Main — ping-pong loop
-// ======================================================================
+// Returns true on match. Sets *rtt_ms to the elapsed time from sent_at to
+// the match. Returns false on timeout; sets *fatal if the socket died so the
+// caller can stop the outer loop.
+bool wait_for_ping_reply(int sock, mv::Parser &parser, uint32_t want_seq,
+                         uint64_t sent_at, double *rtt_ms, bool *fatal) {
+    *fatal = false;
+    uint64_t deadline = now_usec() + PING_TIMEOUT_MS * 1000ULL;
+    for (;;) {
+        int64_t remain_us = static_cast<int64_t>(deadline) - static_cast<int64_t>(now_usec());
+        if (remain_us <= 0) return false;
+        pollfd pfd{sock, POLLIN, 0};
+        if (poll(&pfd, 1, static_cast<int>(remain_us / 1000)) <= 0) return false;
 
-int main(int argc, char *argv[]) {
-    const char *host  = "localhost";
-    int         port  = 5760;
-    int         count = 10;
+        uint8_t rx[512];
+        ssize_t nr = recv(sock, rx, sizeof(rx), 0);
+        if (nr <= 0) { std::perror("recv"); *fatal = true; return false; }
 
-    if (argc >= 2) host  = argv[1];
-    if (argc >= 3) port  = std::atoi(argv[2]);
-    if (argc >= 4) count = std::atoi(argv[3]);
-
-    std::printf("MAVLink Ping — connecting to %s:%d (via ADB forward)\n", host, port);
-
-    int fd = tcp_connect(host, port);
-    if (fd < 0) return 1;
-
-    std::printf("Connected. Waiting for heartbeat...\n");
-
-    ParserCtx px;
-    parser_init(px);
-
-    uint8_t rxbuf[512];
-    bool got_heartbeat = false;
-    uint64_t wait_start = now_usec();
-
-    while (!got_heartbeat) {
-        if (now_usec() - wait_start > 15000000ULL) {   // 15s timeout
-            std::fprintf(stderr, "Timeout waiting for heartbeat\n");
-            close(fd);
-            return 1;
-        }
-
-        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        if (poll(&pfd, 1, 1000) > 0) {
-            ssize_t n = read(fd, rxbuf, sizeof(rxbuf));
-            if (n <= 0) { std::fprintf(stderr, "Connection lost\n"); close(fd); return 1; }
-            for (ssize_t i = 0; i < n; i++) {
-                if (parser_feed(px, rxbuf[i])) {
-                    uint32_t mid = parser_msgid(px);
-                    if (mid == MSG_ID_HEARTBEAT) {
-                        std::printf("  Heartbeat received (sysid=%d)\n", parser_sysid(px));
-                        got_heartbeat = true;
-                        break;
-                    }
-                    if (mid == MSG_ID_STATUSTEXT && px.payload_len >= 2) {
-                        std::printf("  Status: %.*s\n", px.payload_len - 1, &px.payload[1]);
-                    }
-                }
-            }
+        for (ssize_t j = 0; j < nr; j++) {
+            if (!parser.feed(rx[j])) continue;
+            if (parser.msgid() != mv::MSG_ID_PING) continue;
+            uint32_t rx_seq;
+            std::memcpy(&rx_seq, &parser.payload[8], 4);
+            if (rx_seq != want_seq) continue;  // straggler from a prior iter
+            *rtt_ms = (now_usec() - sent_at) / 1000.0;
+            return true;
         }
     }
+}
 
-    // Ping-pong loop
-    std::printf("\n--- MAVLink PING %s:%d ---\n\n", host, port);
+int parse_positive_int(const char *s, int fallback) {
+    if (!s) return fallback;
+    char *end = nullptr;
+    errno = 0;
+    long v = std::strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v <= 0 || v > 1'000'000)
+        return fallback;
+    return static_cast<int>(v);
+}
 
-    uint8_t txbuf[64];
-    auto *rtt_values = new double[count];
-    int received = 0;
-    int lost     = 0;
+}  // namespace
 
-    for (int seq = 0; seq < count; seq++) {
-        uint16_t plen = build_ping(txbuf, static_cast<uint32_t>(seq));
-        uint64_t send_time = now_usec();
+int main(int argc, char *argv[]) {
+    const char *host    = (argc > 1) ? argv[1] : "localhost";
+    const int   port    = parse_positive_int(argc > 2 ? argv[2] : nullptr, 5761);
+    const int   n_pings = parse_positive_int(argc > 3 ? argv[3] : nullptr, 10);
+    std::signal(SIGPIPE, SIG_IGN);
 
-        if (write(fd, txbuf, plen) != plen) {
-            std::fprintf(stderr, "Write failed\n");
+    std::printf("Connecting to %s:%d ...\n", host, port);
+    int sock = tcp_connect(host, port);
+    if (sock < 0) return 1;
+    std::printf("Connected.\n\n");
+
+    mv::Parser parser;
+    std::vector<double> rtts;
+    rtts.reserve(n_pings);
+
+    uint8_t frame_seq = 0;
+    for (int i = 0; i < n_pings; i++) {
+        uint8_t  tx[64];
+        uint32_t ping_seq = static_cast<uint32_t>(i);
+        uint16_t n = build_ping(tx, sizeof(tx), ping_seq, frame_seq++);
+        uint64_t sent_at = now_usec();
+
+        if (send(sock, tx, n, MSG_NOSIGNAL) != static_cast<ssize_t>(n)) {
+            std::perror("send");
             break;
         }
 
-        bool got_reply = false;
-        uint64_t deadline = send_time + 2000000ULL;
-
-        parser_init(px);
-
-        while (!got_reply && now_usec() < deadline) {
-            struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-            int remaining_ms = static_cast<int>((deadline - now_usec()) / 1000);
-            if (remaining_ms <= 0) break;
-
-            if (poll(&pfd, 1, remaining_ms) > 0) {
-                ssize_t n = read(fd, rxbuf, sizeof(rxbuf));
-                if (n <= 0) break;
-                for (ssize_t i = 0; i < n; i++) {
-                    if (parser_feed(px, rxbuf[i])) {
-                        uint32_t mid = parser_msgid(px);
-                        if (mid == MSG_ID_PING && px.payload_len >= 14) {
-                            uint8_t tgt_sys = px.payload[12];
-                            if (tgt_sys == HOST_SYS_ID) {
-                                uint64_t echo_ts;
-                                uint32_t echo_seq;
-                                std::memcpy(&echo_ts,  &px.payload[0], 8);
-                                std::memcpy(&echo_seq, &px.payload[8], 4);
-
-                                double rtt_ms = static_cast<double>(now_usec() - echo_ts) / 1000.0;
-                                rtt_values[received] = rtt_ms;
-                                received++;
-
-                                std::printf("  ping_seq=%u  rtt=%.3f ms  (from sysid=%d)\n",
-                                            echo_seq, rtt_ms, parser_sysid(px));
-                                got_reply = true;
-                            }
-                        }
-                        if (mid == MSG_ID_STATUSTEXT && px.payload_len >= 2) {
-                            std::printf("  [status] %.*s\n", px.payload_len - 1, &px.payload[1]);
-                        }
-                    }
-                }
-            }
+        double rtt_ms = 0;
+        bool   fatal  = false;
+        if (wait_for_ping_reply(sock, parser, ping_seq, sent_at, &rtt_ms, &fatal)) {
+            rtts.push_back(rtt_ms);
+            std::printf("  [%2d] seq=%u  rtt=%.2f ms  sysid=%u\n",
+                        i, ping_seq, rtt_ms, parser.sysid());
+        } else {
+            std::printf("  [%2d] timeout\n", i);
+            if (fatal) break;
         }
 
-        if (!got_reply) {
-            std::printf("  ping_seq=%d  *** timeout ***\n", seq);
-            lost++;
-        }
-
-        usleep(100000);  // 100ms between pings
+        std::this_thread::sleep_for(INTER_PING_GAP);
     }
 
-    // Statistics
-    std::printf("\n--- ping statistics ---\n");
-    std::printf("%d packets sent, %d received, %d lost (%.0f%% loss)\n",
-                count, received, lost,
-                count > 0 ? (100.0 * lost / count) : 0.0);
+    close(sock);
 
-    if (received > 0) {
-        double sum = 0, min_rtt = 1e9, max_rtt = 0;
-        for (int i = 0; i < received; i++) {
-            sum += rtt_values[i];
-            if (rtt_values[i] < min_rtt) min_rtt = rtt_values[i];
-            if (rtt_values[i] > max_rtt) max_rtt = rtt_values[i];
-        }
-        double avg = sum / received;
-        double variance = 0;
-        for (int i = 0; i < received; i++) {
-            double d = rtt_values[i] - avg;
-            variance += d * d;
-        }
-        double stddev = std::sqrt(variance / received);
-
-        std::printf("rtt min/avg/max/stddev = %.3f/%.3f/%.3f/%.3f ms\n",
-                    min_rtt, avg, max_rtt, stddev);
+    if (rtts.empty()) {
+        std::printf("\nNo responses.\n");
+        return 3;
     }
-
-    delete[] rtt_values;
-    close(fd);
-    return lost > 0 ? 1 : 0;
+    const auto [mn, mx] = std::minmax_element(rtts.begin(), rtts.end());
+    double sum = 0;
+    for (double v : rtts) sum += v;
+    std::printf("\n%zu/%d responses  mean=%.2f  min=%.2f  max=%.2f ms\n",
+                rtts.size(), n_pings, sum / rtts.size(), *mn, *mx);
+    return 0;
 }

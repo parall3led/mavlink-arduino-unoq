@@ -14,6 +14,10 @@
 #define MAVLINK_MSG_ID_HEARTBEAT 0u
 #define MAVLINK_MSG_ID_PING      4u
 
+// CRC_EXTRA bytes from the MAVLink common.xml dialect — must match the host.
+#define CRC_EXTRA_HEARTBEAT 50
+#define CRC_EXTRA_PING      237
+
 #define MAV_TYPE_ONBOARD_CONTROLLER       18
 #define MAV_AUTOPILOT_INVALID             8
 #define MAV_MODE_FLAG_CUSTOM_MODE_ENABLED 1
@@ -52,6 +56,26 @@ uint32_t pingFlashUntil = 0;
 uint32_t hbFlashUntil   = 0;
 
 /* ─── MAVLink helpers ──────────────────────────────────────────────────── */
+// X.25 / CRC-16/MCRF4XX, byte-at-a-time — byte-for-byte identical to the
+// host-side implementation in include/mavlink_v2.hpp.
+static uint16_t crc_accumulate(uint8_t b, uint16_t crc) {
+    uint8_t tmp = b ^ (uint8_t)(crc & 0xFF);
+    tmp ^= (tmp << 4);
+    crc = (crc >> 8)
+        ^ ((uint16_t)tmp << 8)
+        ^ ((uint16_t)tmp << 3)
+        ^ ((uint16_t)tmp >> 4);
+    return crc;
+}
+
+static uint8_t crc_extra_for_msgid(uint32_t msgid) {
+    switch (msgid) {
+        case MAVLINK_MSG_ID_HEARTBEAT: return CRC_EXTRA_HEARTBEAT;
+        case MAVLINK_MSG_ID_PING:      return CRC_EXTRA_PING;
+        default:                       return 0;
+    }
+}
+
 uint16_t mavlink_pack(uint8_t *buf, uint32_t msgid,
                       const uint8_t *payload, uint8_t payload_len) {
     static uint8_t seq = 0;
@@ -68,11 +92,12 @@ uint16_t mavlink_pack(uint8_t *buf, uint32_t msgid,
     memcpy(&buf[10], payload, payload_len);
 
     uint16_t crc = 0xFFFF;
-    for (int i = 1; i < 10; i++) crc ^= buf[i];
-    for (int i = 0; i < payload_len; i++) crc ^= payload[i];
+    for (int i = 1; i < 10; i++)  crc = crc_accumulate(buf[i],     crc);
+    for (int i = 0; i < payload_len; i++) crc = crc_accumulate(payload[i], crc);
+    crc = crc_accumulate(crc_extra_for_msgid(msgid), crc);
 
-    buf[10 + payload_len] = crc & 0xFF;
-    buf[11 + payload_len] = (crc >> 8) & 0xFF;
+    buf[10 + payload_len] = (uint8_t)(crc & 0xFF);
+    buf[11 + payload_len] = (uint8_t)(crc >> 8);
     return payload_len + 12;
 }
 
@@ -113,15 +138,20 @@ uint32_t parser_msgid(const Parser *p) {
 bool parser_feed(Parser *p, uint8_t byte) {
     switch (p->state) {
         case PARSE_IDLE:
-            if (byte == MAVLINK_STX_V2) p->state = PARSE_HEADER;
-            p->header_idx = 0;
+            if (byte == MAVLINK_STX_V2) {
+                p->state = PARSE_HEADER;
+                p->header_idx = 0;
+                p->payload_idx = 0;
+                p->crc_idx = 0;
+            }
             return false;
         case PARSE_HEADER:
             p->header[p->header_idx++] = byte;
             if (p->header_idx == 9) {
                 p->payload_len = p->header[0];
-                p->payload_idx = 0;
-                p->crc_idx     = 0;
+                // Signed frames (INCOMPAT_FLAGS=0x01) have 13 trailing bytes we
+                // don't handle — drop the frame.
+                if (p->header[1] != 0) { p->state = PARSE_IDLE; return false; }
                 p->state = p->payload_len ? PARSE_PAYLOAD : PARSE_CRC;
             }
             return false;
@@ -131,7 +161,18 @@ bool parser_feed(Parser *p, uint8_t byte) {
             return false;
         case PARSE_CRC:
             p->crc_bytes[p->crc_idx++] = byte;
-            if (p->crc_idx == 2) { p->state = PARSE_IDLE; return true; }
+            if (p->crc_idx == 2) {
+                p->state = PARSE_IDLE;
+                uint16_t crc = 0xFFFF;
+                for (uint8_t i = 0; i < 9; i++)
+                    crc = crc_accumulate(p->header[i], crc);
+                for (uint8_t i = 0; i < p->payload_len; i++)
+                    crc = crc_accumulate(p->payload[i], crc);
+                crc = crc_accumulate(crc_extra_for_msgid(parser_msgid(p)), crc);
+                uint16_t recv = (uint16_t)p->crc_bytes[0]
+                              | ((uint16_t)p->crc_bytes[1] << 8);
+                return (crc == recv);
+            }
             return false;
     }
     p->state = PARSE_IDLE;
@@ -279,8 +320,9 @@ void loop() {
                 uint32_t seq;
                 memcpy(&time_usec, parser.payload,      8);
                 memcpy(&seq,       &parser.payload[8],  4);
-                uint8_t tgt_sys  = parser.header[5];
-                uint8_t tgt_comp = parser.header[6];
+                // header layout: LEN,INCOMPAT,COMPAT,SEQ,SYSID,COMPID,MSGID[3]
+                uint8_t tgt_sys  = parser.header[4];  // sender's SYSID
+                uint8_t tgt_comp = parser.header[5];  // sender's COMPID
 
                 uint16_t len = build_ping(txbuf, time_usec, seq, tgt_sys, tgt_comp);
                 Serial.write(txbuf, len);
