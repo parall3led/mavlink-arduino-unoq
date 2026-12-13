@@ -86,6 +86,61 @@ Or skip the hardware entirely and run against the Python emulator — see
   active), PING reflects on receive. Signed frames (`INCOMPAT_FLAGS != 0`) are
   rejected by the parser — only unsigned v2 is supported.
 
+## Debugging story: the XOR that wasn't a CRC
+
+This repo's first public cut compiled, flashed, and ran — but the Python
+host program waited forever for a heartbeat and the Arduino logged its
+own heartbeats clearly. Two independent reads of the stack said everything
+was fine. The bug was a classic cross-layer integration failure, and the
+way it surfaced is worth writing down.
+
+**Symptom.** Firmware `Serial.write(buf, len)` on heartbeats, LED blinks on
+schedule. Host `recv()` sees bytes arriving. Host parser never fires its
+"frame OK" callback. No MAVLink decoder (QGroundControl, pymavlink) could
+decode the stream either.
+
+**First-pass debugging — wrong hypotheses.**
+- Serial-line corruption? `hexdump -C` on the raw USB-CDC stream showed a
+  clean MAVLink v2 preamble (`FD` STX, correct LEN, SYSID=1, MSGID=0).
+- Byte order? Little-endian on both sides; LEN decoded correctly.
+- Timing? Host polled with `select()`, so no blocked receive.
+
+**Root cause.** An independent code-review pass of the firmware CRC
+implementation found this:
+```c
+uint16_t crc = 0xFFFF;
+for (int i = 1; i < 10; i++)   crc ^= buf[i];
+for (int i = 0; i < payload_len; i++) crc ^= payload[i];
+```
+That isn't X.25 CRC — it's an 8-bit XOR accumulated into a 16-bit word.
+No bit rotation, no polynomial feedback, no `CRC_EXTRA`. The host's correct
+X.25 implementation computed one value; the firmware computed something
+unrelated. Every frame failed the CRC check on the host side and was
+silently dropped — correct MAVLink behavior for an invalid frame.
+
+Simultaneously the firmware's ping-reply logic was reading SYSID from
+`header[5]` and COMPID from `header[6]` — those slots are COMPID and
+MSGID low-byte. The reply target was wrong on every ping even if the CRC
+had been right.
+
+**The fix** was a 30-line patch to port the real X.25 accumulate loop and
+the `CRC_EXTRA` lookup from `include/mavlink_v2.hpp` into the sketch, plus
+two index changes for the reply targets. Both are now exercised by
+`tests/test_mavlink_v2.cpp`:
+- `test_crc_vectors` pins the X.25 implementation against the canonical
+  MCRF4XX reference vector (`"123456789" → 0x6F91`).
+- `test_roundtrip_heartbeat` / `test_roundtrip_ping` prove the host and
+  the shared header round-trip byte-for-byte.
+- `test_parser_rejects_signed_frame` guards the related INCOMPAT-flags
+  edge case.
+
+**The takeaway** that matters for anyone touching an autopilot link: a
+MAVLink v2 "bad CRC" is indistinguishable from "noise on the wire" at the
+parser level. There's no error log, no stall, no retry — the receiver
+simply never sees the frame. If you don't gate your protocol logic on a
+test that exercises the full pack/parse round-trip against a reference
+implementation, every byte can look correct and nothing works.
+
 ## Gotchas (so you don't rediscover them the hard way)
 
 - **`wait_linux_boot=no` is required.** Without it the sketch waits forever on
