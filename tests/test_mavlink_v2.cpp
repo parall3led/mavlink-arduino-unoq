@@ -110,6 +110,32 @@ static void test_roundtrip_ping() {
     EXPECT_EQ(rx_seq, seq);
 }
 
+static void test_roundtrip_local_position_ned() {
+    std::printf("test_roundtrip_local_position_ned\n");
+    // LOCAL_POSITION_NED: uint32 time_boot_ms + 6 * float (x,y,z,vx,vy,vz)
+    uint8_t payload[28] = {};
+    uint32_t t = 1234567;
+    float x = 1.5f, y = -2.25f, z = 10.0f, vx = 0.1f, vy = 0.2f, vz = -0.05f;
+    std::memcpy(&payload[0],  &t,  4);
+    std::memcpy(&payload[4],  &x,  4);
+    std::memcpy(&payload[8],  &y,  4);
+    std::memcpy(&payload[12], &z,  4);
+    std::memcpy(&payload[16], &vx, 4);
+    std::memcpy(&payload[20], &vy, 4);
+    std::memcpy(&payload[24], &vz, 4);
+
+    uint8_t frame[64];
+    uint16_t n = mv::pack(frame, sizeof(frame), mv::MSG_ID_LOCAL_POSITION_NED,
+                          payload, 28, 1, 196, 0);
+    mv::Parser p;
+    bool landed = false;
+    for (uint16_t i = 0; i < n; i++) if (p.feed(frame[i])) landed = true;
+    EXPECT_TRUE(landed);
+    EXPECT_EQ(p.msgid(), mv::MSG_ID_LOCAL_POSITION_NED);
+    float rx_x; std::memcpy(&rx_x, &p.payload[4], 4);
+    EXPECT_TRUE(rx_x == x);
+}
+
 static void test_roundtrip_statustext() {
     std::printf("test_roundtrip_statustext\n");
     uint8_t payload[51] = {};
@@ -217,6 +243,7 @@ int main() {
     test_crc_vectors();
     test_roundtrip_heartbeat();
     test_roundtrip_ping();
+    test_roundtrip_local_position_ned();
     test_roundtrip_statustext();
     test_crc_corruption_rejected();
     test_pack_overflow_returns_zero();
