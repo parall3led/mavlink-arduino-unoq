@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  host-build-and-test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        compiler:
+          - { cxx: g++ }
+          - { cxx: clang++ }
+        exclude:
+          # macOS runners don't ship a working g++ — brew install is slow
+          # and the clang++ coverage is enough.
+          - os: macos-latest
+            compiler: { cxx: g++ }
+    env:
+      CXX: ${{ matrix.compiler.cxx }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build host + tests
+        run: make all
+      - name: Run tests
+        run: make test

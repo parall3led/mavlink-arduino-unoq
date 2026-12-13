@@ -1,6 +1,6 @@
 # MAVLink on Arduino UNO Q (STM32U585 + Zephyr RTOS)
 
-[![tests](https://img.shields.io/badge/tests-10%20passing-brightgreen)](tests/test_mavlink_v2.cpp)
+[![CI](https://github.com/parall3led/mavlink-arduino-unoq/actions/workflows/ci.yml/badge.svg)](https://github.com/parall3led/mavlink-arduino-unoq/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > 🚀 **[Live browser demo](https://parall3led.github.io/mavlink-wasm-demo/)** — this
