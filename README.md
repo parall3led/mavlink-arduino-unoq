@@ -3,6 +3,10 @@
 [![CI](https://github.com/parall3led/mavlink-arduino-unoq/actions/workflows/ci.yml/badge.svg)](https://github.com/parall3led/mavlink-arduino-unoq/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+> 🚀 **[Live browser demo](https://parall3led.github.io/mavlink-wasm-demo/)** — this
+> repo's `include/mavlink_v2.hpp`, compiled to WebAssembly, decoding a
+> pre-recorded flight stream in your browser.
+
 Bidirectional **MAVLink v2** heartbeat / ping-pong between an STM32U585
 MCU running Zephyr RTOS and a host program over TCP — the same autopilot ↔
 ground-station link pattern used by PX4 and ArduPilot UAS stacks.
